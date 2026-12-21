@@ -13,6 +13,9 @@ const MAX_MARGIN = 0.35;
 const MIN_MARGIN = 0.02;
 const MIN_LOOP_GAIN = 0.01;
 const MAX_LOOP_GAIN = 0.08;
+const REFINE_ROUNDS = 4;
+// Bumped when the hourly price math changes, so the Action rebuilds the 30 days instead of mixing old and new prices.
+export const STATE_VERSION = 2;
 
 const finite = (n) => typeof n === 'number' && Number.isFinite(n);
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
@@ -43,65 +46,83 @@ export function readMarkets(list, league) {
   return out;
 }
 
-// Price of every item in Exalted for one hour, from the traded volumes (geometric mean weighted by value traded).
+// Weighted median of [value, weight] pairs; null when nothing usable.
+export function weightedMedian(list) {
+  const pts = list.filter(([v, w]) => finite(v) && finite(w) && w > 0).sort((a, b) => a[0] - b[0]);
+  const total = pts.reduce((s, x) => s + x[1], 0);
+  let acc = 0;
+  for (const [v, w] of pts) {
+    acc += w;
+    if (acc >= total / 2) return v;
+  }
+  return null;
+}
+
+// Price of every item in Exalted for one hour: weighted median of what each market says it is worth.
 export function hourPrices(markets) {
   const prices = new Map([[EXALTED, 1]]);
   const units = new Map();
+  const links = new Map();
   for (const m of markets) {
     units.set(m.a, (units.get(m.a) ?? 0) + m.va);
     units.set(m.b, (units.get(m.b) ?? 0) + m.vb);
-  }
-  const estimate = (known, skip) => {
-    const acc = new Map();
-    for (const m of markets) {
-      for (const [x, vx, y, vy] of [
-        [m.a, m.va, m.b, m.vb],
-        [m.b, m.vb, m.a, m.va],
-      ]) {
-        if (skip(x) || !known.has(y)) continue;
-        const w = vy * known.get(y);
-        const p = w / vx;
-        const s = acc.get(x) ?? { lw: 0, w: 0 };
-        s.lw += Math.log(p) * w;
-        s.w += w;
-        acc.set(x, s);
-      }
+    for (const [x, vx, y, vy] of [
+      [m.a, m.va, m.b, m.vb],
+      [m.b, m.vb, m.a, m.va],
+    ]) {
+      if (!links.has(x)) links.set(x, []);
+      links.get(x).push({ y, vx, vy });
     }
-    return acc;
-  };
-  // Items reached through Exalted first, then through those, and so on.
-  for (let pass = 0; pass < 4; pass++) {
-    const acc = estimate(prices, (x) => prices.has(x));
-    if (!acc.size) break;
-    for (const [x, s] of acc) prices.set(x, Math.exp(s.lw / s.w));
   }
-  // One more round using every pair, so a tiny direct trade does not decide the price alone.
-  const refined = estimate(prices, (x) => x === EXALTED);
-  for (const [x, s] of refined) prices.set(x, Math.exp(s.lw / s.w));
+  const implied = (x, weight) => {
+    const pts = [];
+    for (const l of links.get(x)) {
+      const py = prices.get(l.y);
+      if (py) pts.push([(l.vy * py) / l.vx, weight(l, py)]);
+    }
+    return weightedMedian(pts);
+  };
+  // First guess through Exalted, then through those, weighted by units of the item: one overpaid trade cannot set it.
+  for (let pass = 0; pass < 6; pass++) {
+    const found = new Map();
+    for (const x of links.keys()) {
+      if (prices.has(x)) continue;
+      const p = implied(x, (l) => l.vx);
+      if (p) found.set(x, p);
+    }
+    if (!found.size) break;
+    for (const [x, p] of found) prices.set(x, p);
+  }
+  // Then every pair counts by its smaller side, the value that really changed hands (a market paid 10x over weighs little).
+  for (let round = 0; round < REFINE_ROUNDS; round++) {
+    const next = new Map();
+    for (const x of links.keys()) {
+      if (x === EXALTED || !prices.has(x)) continue;
+      const px = prices.get(x);
+      const p = implied(x, (l, py) => Math.min(l.vy * py, l.vx * px));
+      if (p) next.set(x, p);
+    }
+    for (const [x, p] of next) prices.set(x, p);
+  }
   return { prices, units };
 }
 
-// Mean of the last `win` known prices up to index i (inclusive), weighted by units traded.
+// Median of the last `win` known prices up to index i (inclusive), weighted by units traded: one wild hour cannot move it.
 export function priceAt(p, v, i, win = 3) {
-  let sw = 0;
-  let sp = 0;
-  let seen = 0;
-  for (let k = i; k >= 0 && seen < win; k--) {
+  const pts = [];
+  for (let k = i; k >= 0 && pts.length < win; k--) {
     if (!finite(p[k])) continue;
-    const w = Math.max(1, v?.[k] ?? 1);
-    sw += w;
-    sp += p[k] * w;
-    seen++;
+    pts.push([p[k], Math.max(1, v?.[k] ?? 1)]);
     if (i - k > win * 4) break;
   }
-  return sw ? sp / sw : null;
+  return weightedMedian(pts);
 }
 
 export const change = (now, before) => (finite(now) && finite(before) && before > 0 ? now / before - 1 : null);
 
 // Hourly state kept between runs: aligned arrays of price (ex) and units for each item.
 export function emptyState(league) {
-  return { v: 1, league, hours: [], items: {}, pairs: {} };
+  return { v: STATE_VERSION, league, hours: [], items: {}, pairs: {} };
 }
 
 export function addHour(state, t, markets, maxHours = HISTORY_HOURS) {
@@ -178,23 +199,22 @@ export function volatility(series) {
   return Math.sqrt(rets.reduce((a, b) => a + (b - mean) ** 2, 0) / rets.length);
 }
 
-// Price and volume per 12 h block, oldest first.
+// Price (median of the hours) and volume per 12 h block, oldest first.
 export function buckets(hours, p, v, endT, count = 60, size = BUCKET_HOURS) {
   const out = { p: Array(count).fill(null), v: Array(count).fill(0) };
   const start = endT - count * size * HOUR;
-  const sums = Array.from({ length: count }, () => ({ pw: 0, w: 0, n: 0 }));
+  const sums = Array.from({ length: count }, () => ({ pts: [], n: 0 }));
   for (let i = 0; i < hours.length; i++) {
     const k = Math.floor((hours[i] - start) / (size * HOUR));
     if (k < 0 || k >= count || !finite(p[i])) continue;
     const u = v[i] ?? 0;
-    const w = Math.max(u, 0.01);
-    sums[k].pw += p[i] * w;
-    sums[k].w += w;
+    sums[k].pts.push([p[i], Math.max(u, 0.01)]);
     out.v[k] += u;
     sums[k].n++;
   }
   sums.forEach((s, k) => {
-    out.p[k] = s.w ? round(s.pw / s.w, 4) : null;
+    const med = weightedMedian(s.pts);
+    out.p[k] = med === null ? null : round(med, 4);
     out.v[k] = s.n ? round(out.v[k] / s.n, 3) : 0;
   });
   return out;
@@ -361,7 +381,7 @@ export function findLoops(markets, prices, { minLegEx = 300, limit = 20 } = {}) 
   return out.sort((x, y) => y.conf - x.conf || y.gain - x.gain).slice(0, limit);
 }
 
-// League start: daily average price (ex) of each item and the day 1 → day 7 change.
+// League start: daily median price (ex) of each item and the day 1 → day 7 change.
 // A day only counts with real trading: the first hours of a league have stray orders at silly prices.
 const MIN_DAY_UNITS = 10;
 const MIN_DAY_HOURS = 4;
@@ -373,10 +393,9 @@ export function leagueStartStats(hoursData, startT, days = 8) {
     if (d < 0 || d >= days) continue;
     for (const [id, p] of h.prices) {
       const u = h.units.get(id) ?? 0;
-      const s = perItem.get(id) ?? { day: Array.from({ length: days }, () => ({ pw: 0, w: 0, u: 0, n: 0 })), ex: 0 };
+      const s = perItem.get(id) ?? { day: Array.from({ length: days }, () => ({ pts: [], u: 0, n: 0 })), ex: 0 };
       const day = s.day[d];
-      day.pw += p * Math.max(u, 0.01);
-      day.w += Math.max(u, 0.01);
+      day.pts.push([p, Math.max(u, 0.01)]);
       day.u += u;
       day.n++;
       s.ex += u * p;
@@ -386,7 +405,7 @@ export function leagueStartStats(hoursData, startT, days = 8) {
   const totalHours = new Set(hoursData.map((h) => h.t)).size || 1;
   const out = {};
   for (const [id, s] of perItem) {
-    const dp = s.day.map((x) => (x.w && x.u >= MIN_DAY_UNITS && x.n >= MIN_DAY_HOURS ? x.pw / x.w : null));
+    const dp = s.day.map((x) => (x.u >= MIN_DAY_UNITS && x.n >= MIN_DAY_HOURS ? weightedMedian(x.pts) : null));
     const d1 = dp[0] ?? dp[1] ?? dp[2];
     const d7 = dp[6] ?? dp[5] ?? dp[7];
     const chg = change(d7, d1);

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
-import { DAY, DIVINE, CHAOS, HOUR, addHour, emptyState, findLoops, hourPrices, itemSummary, marginPairs, readMarkets } from './economy-math.mjs';
+import { DAY, DIVINE, CHAOS, HOUR, STATE_VERSION, addHour, emptyState, findLoops, hourPrices, itemSummary, marginPairs, readMarkets } from './economy-math.mjs';
 import { fetchHour, hourOf, itemMeta, leagueSlug, loadBaseItems, ninjaImages } from './exchange-api.mjs';
 
 const OUT = path.resolve(process.argv[2] || 'out');
@@ -28,6 +28,10 @@ export function readState(dir, slug) {
   }
   if (!s || typeof s !== 'object' || !Array.isArray(s.hours) || !s.items || typeof s.items !== 'object') throw new Error(`state ${slug} has an unexpected shape`);
   return s;
+}
+// A state written by older price math is rebuilt from the exchange history (the first run after an update reads ~160 hours).
+export function stateOrFresh(s, league) {
+  return s && s.v === STATE_VERSION ? s : emptyState(league);
 }
 const writeState = (slug, s) => fs.writeFileSync(path.join(STATE, `${slug}.json.gz`), zlib.gzipSync(JSON.stringify(s)));
 
@@ -68,7 +72,7 @@ async function loadImages(league, slug) {
   return img;
 }
 
-function summary(state, markets, baseItems, images, t) {
+export function summary(state, markets, baseItems, images, t) {
   const items = [];
   for (const id of Object.keys(state.items)) {
     const meta = itemMeta(id, baseItems);
@@ -80,7 +84,9 @@ function summary(state, markets, baseItems, images, t) {
   const known = new Set(items.map((i) => i.id));
   const pairs = marginPairs(markets, prices, state.pairs).filter((p) => known.has(p.item) && known.has(p.cur));
   const loops = findLoops(markets, prices).filter((l) => l.steps.every((s) => known.has(s)));
-  return { v: 1, league: state.league, hour: t, updated: new Date().toISOString(), div: prices.get(DIVINE) ?? null, chaos: prices.get(CHAOS) ?? null, items, pairs, loops };
+  // Same number as the Divine and Chaos rows, so the tab converts with the rate it shows.
+  const rowPrice = (id) => items.find((i) => i.id === id)?.p ?? prices.get(id) ?? null;
+  return { v: 1, league: state.league, hour: t, updated: new Date().toISOString(), div: rowPrice(DIVINE), chaos: rowPrice(CHAOS), items, pairs, loops };
 }
 
 async function main() {
@@ -96,7 +102,7 @@ async function main() {
     const slug = leagueSlug(l);
     const s = readState(STATE, slug);
     if (!s && fs.existsSync(path.join(OUT, `${slug}.json`))) throw new Error(`state ${slug} missing for a published league`);
-    return s ?? emptyState(l);
+    return stateOrFresh(s, l);
   };
   const states = new Map(leagues.map((l) => [l, stateFor(l)]));
   const lastKnown = Math.min(...[...states.values()].map((s) => s.hours.at(-1) ?? 0));
