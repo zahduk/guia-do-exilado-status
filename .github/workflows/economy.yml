@@ -1,0 +1,60 @@
+# Goes to .github/workflows/economy.yml in the status repository; the three .mjs files go to economy/.
+# Each run reads the newest hour of the GGG Currency Exchange and replaces the single commit of the "economy" branch,
+# so the history never grows. The app reads https://raw.githubusercontent.com/<owner>/<repo>/economy/<league>.json.
+name: economy
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: economy
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      # The token never stays in .git/config: only the Publish step gets it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      # Exit code 2 = the branch does not exist yet (first run): start empty. Any other failure stops the run, so nothing is published.
+      - name: Previous data
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          set +e
+          git ls-remote --exit-code --heads origin economy > /dev/null
+          code=$?
+          set -e
+          if [ "$code" -eq 2 ]; then echo "no economy branch yet"; exit 0; fi
+          if [ "$code" -ne 0 ]; then echo "ls-remote failed ($code)"; exit 1; fi
+          git fetch --depth 1 origin economy
+          git archive FETCH_HEAD | tar -x -C out
+
+      - name: Read the newest hours
+        run: node economy/economy-hourly.mjs out
+
+      - name: Publish
+        working-directory: out
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init -q
+          git checkout -q --orphan economy
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "economy $(date -u +%Y-%m-%dT%H)"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" economy
