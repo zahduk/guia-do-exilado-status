@@ -75,20 +75,24 @@ export function itemMeta(id, baseItems) {
   return { n: b?.name || id.split('/').pop(), c: categoryOf(id, b) };
 }
 
-// Name (lower case) → picture address from poe.ninja, for items the app has no local icon for.
-export async function ninjaImages(league) {
-  const out = {};
+// Name (lower case) → picture address from poe.ninja, plus the categories that failed (callers that cache must not keep a partial map).
+export async function ninjaImagesReport(league) {
+  const images = {};
+  const failed = [];
   for (const type of NINJA_TYPES) {
     try {
       const j = await getJson(`${NINJA}?league=${encodeURIComponent(league)}&type=${type}`, { tries: 2 });
-      for (const it of j.items || []) if (it?.name && it.image) out[it.name.toLowerCase()] = it.image;
+      for (const it of j.items || []) if (it?.name && it.image) images[it.name.toLowerCase()] = it.image;
     } catch {
-      // A missing category only costs its pictures.
+      failed.push(type);
     }
     await sleep(500);
   }
-  return out;
+  return { images, failed };
 }
+
+// A missing category only costs its pictures.
+export const ninjaImages = async (league) => (await ninjaImagesReport(league)).images;
 
 // Same slug the app uses to find a league's file.
 export const leagueSlug = (league) =>
