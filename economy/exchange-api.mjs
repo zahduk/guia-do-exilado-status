@@ -52,21 +52,51 @@ export async function fetchHour(t, { cacheDir, leagues } = {}) {
   return out;
 }
 
-// Metadata id → { name, item_class } for the ids that show up on the exchange.
-export async function loadBaseItems(cacheFile) {
-  if (cacheFile && fs.existsSync(cacheFile) && Date.now() - fs.statSync(cacheFile).mtimeMs < 24 * 3600 * 1000) {
-    return JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+const DAY_MS = 24 * 3600 * 1000;
+
+// Day cache with its own date inside: the Action unpacks the files from git, which gives them the date of the last commit.
+export function readDayCache(file, now = Date.now()) {
+  if (!file || !fs.existsSync(file)) return { data: null, fresh: false };
+  // A broken cache only costs a fresh download, never a failed run.
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return { data: null, fresh: false };
+    // Written before the date was kept: still good as the previous data.
+    if (typeof j.at !== 'number' || !j.data) return { data: j, fresh: false };
+    return { data: j.data, fresh: now - j.at < DAY_MS };
+  } catch {
+    return { data: null, fresh: false };
   }
-  const all = await getJson(BASE_ITEMS);
+}
+
+export function writeDayCache(file, data, now = Date.now()) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ at: now, data }));
+}
+
+// Metadata id → { name, item_class } for the ids that show up on the exchange. A failed or empty download keeps the previous names.
+export async function loadBaseItems(cacheFile, now = Date.now(), download = () => getJson(BASE_ITEMS)) {
+  const cache = readDayCache(cacheFile, now);
+  if (cache.fresh) return cache.data;
+  let all = {};
+  try {
+    all = await download();
+  } catch (err) {
+    if (!cache.data) throw err;
+    console.log(`nomes dos itens: ${err.message}; mantém o arquivo anterior`);
+    return cache.data;
+  }
   const slim = {};
   for (const [id, b] of Object.entries(all)) {
     if (!/^Metadata\/Items\/(Currency|Gems?|SoulCores|MapFragments|Pinnacle|Expedition|Ultimatum|Breach|Delirium|Ritual|Abyss|Incubator|Atlas)/.test(id)) continue;
     if (b?.name) slim[id] = { name: b.name, item_class: b.item_class };
   }
-  if (cacheFile) {
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    fs.writeFileSync(cacheFile, JSON.stringify(slim));
+  if (!Object.keys(slim).length) {
+    if (!cache.data) throw new Error('nomes dos itens: lista vazia');
+    console.log('nomes dos itens: lista vazia; mantém o arquivo anterior');
+    return cache.data;
   }
+  if (cacheFile) writeDayCache(cacheFile, slim, now);
   return slim;
 }
 
