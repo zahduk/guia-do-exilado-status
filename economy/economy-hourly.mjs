@@ -141,8 +141,9 @@ export function summary(state, markets, baseItems, images, t) {
 
 async function main() {
   fs.mkdirSync(STATE, { recursive: true });
-  const baseItems = await loadBaseItems(path.join(STATE, 'base-items.json'));
   const newest = await newestHour();
+  const traded = newest.markets.flatMap((m) => m.market_pair ?? []);
+  const baseItems = await loadBaseItems(path.join(STATE, 'base-items.json'), undefined, undefined, traded);
   const counts = {};
   for (const m of newest.markets) counts[m.league] = (counts[m.league] || 0) + 1;
   const keep = (l) => {

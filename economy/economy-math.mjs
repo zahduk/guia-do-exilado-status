@@ -438,14 +438,28 @@ export function volumeLevel(vx) {
   return vx >= 2000 ? 'high' : vx >= 150 ? 'mid' : 'low';
 }
 
-// Item category, same ids as the app's economy menu.
+// Families the game files as plain currency or soul core, by the start of the id's last part.
+const FAMILIES = [
+  [/^AbyssalBenchTicket|sGaze$/, 'Abyss'],
+  [/DistilledEmotion/, 'Delirium'],
+  [/^CurrencyVerisium|^CurrencyRerollRemnant$/, 'Verisium'],
+  [/^CurrencyArcaneFlux|^CurrencyUpgradeInherentTo|^CurrencySetKalguuranSkillGem|^Expedition2Logbook$/, 'Expedition'],
+  [/^CurrencyBreach(Shard|Fragment)$/, 'Breach'],
+  [/^CurrencyAfflictionShard$|PinnacleKey(Shard)?$/, 'Fragments'],
+  [/^RuneWarping|^RuneConvert|^Emergent/, 'Runes'],
+  [/^Idol|^Talisman|^Carved/, 'Idols'],
+];
+
+// Item category, same ids as the app's economy menu and the same split as poe.ninja.
 export function categoryOf(id, base) {
   const cls = base?.item_class ?? '';
   const name = base?.name ?? '';
   const path = id.split('/').slice(2, -1).join('/');
   if (/Gems?$/.test(path) && /Uncut/.test(cls)) return 'UncutGems';
   if (cls === 'Support Skill Gem') return 'LineageSupportGems';
-  if (cls === 'Omen') return path.includes('Expedition') ? 'Expedition' : 'Ritual';
+  if (cls === 'Omen') return 'Ritual';
+  const family = FAMILIES.find(([re]) => re.test(id.split('/').pop()));
+  if (family) return family[1];
   if (cls === 'SoulCore') return / Rune( of .*)?$|^Rune of /.test(name) || /Rune$/.test(name) ? 'Runes' : 'SoulCores';
   if (/Essence/.test(name)) return 'Essences';
   if (/Abyss/.test(path)) return 'Abyss';

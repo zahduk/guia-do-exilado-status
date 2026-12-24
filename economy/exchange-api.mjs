@@ -53,6 +53,8 @@ export async function fetchHour(t, { cacheDir, leagues } = {}) {
 }
 
 const DAY_MS = 24 * 3600 * 1000;
+// An id without a name asks for the list again, but not at every run: the source can take days to have it.
+const UNNAMED_RETRY_MS = 3 * 3600 * 1000;
 
 // Day cache with its own date inside: the Action unpacks the files from git, which gives them the date of the last commit.
 export function readDayCache(file, now = Date.now()) {
@@ -63,7 +65,7 @@ export function readDayCache(file, now = Date.now()) {
     if (!j || typeof j !== 'object' || Array.isArray(j)) return { data: null, fresh: false };
     // Written before the date was kept: still good as the previous data.
     if (typeof j.at !== 'number' || !j.data) return { data: j, fresh: false };
-    return { data: j.data, fresh: now - j.at < DAY_MS };
+    return { data: j.data, fresh: now - j.at < DAY_MS, age: now - j.at };
   } catch {
     return { data: null, fresh: false };
   }
@@ -75,9 +77,10 @@ export function writeDayCache(file, data, now = Date.now()) {
 }
 
 // Metadata id → { name, item_class } for the ids that show up on the exchange. A failed or empty download keeps the previous names.
-export async function loadBaseItems(cacheFile, now = Date.now(), download = () => getJson(BASE_ITEMS)) {
+export async function loadBaseItems(cacheFile, now = Date.now(), download = () => getJson(BASE_ITEMS), ids = []) {
   const cache = readDayCache(cacheFile, now);
-  if (cache.fresh) return cache.data;
+  const unnamed = cache.fresh && cache.age >= UNNAMED_RETRY_MS && ids.some((id) => !cache.data[id]);
+  if (cache.fresh && !unnamed) return cache.data;
   let all = {};
   try {
     all = await download();
